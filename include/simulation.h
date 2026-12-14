@@ -28,6 +28,6 @@ void cashier_process(Simulation *sim, int cashier_id);
 void customer_process(Simulation *sim, int customer_id);
 
 // Attach to existing named semaphores (for independent processes)
-void sim_attach_named_sems(Simulation *sim);
+STATUS sim_attach_named_sems(Simulation *sim);
 
 #endif

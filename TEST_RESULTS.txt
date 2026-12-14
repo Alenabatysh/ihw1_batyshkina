@@ -1,0 +1,23 @@
+ИДЗ-5 standalone package — verification record
+Date: 2026-12-14
+Environment: Linux container, GCC, GNU Make, loopback UDP (127.0.0.1)
+
+Commands executed:
+  make clean
+  make all
+  make test-udp
+
+Results:
+  - Build: passed with -Wall -Wextra -Werror.
+  - UDP integration: PASS.
+  - Observer registration: passed.
+  - Multiple simultaneous observers: passed.
+  - Observer disconnect while simulation continues: passed.
+  - Observer re-registration / reconnect: passed.
+  - Late observer receives cached final snapshot: passed.
+  - Active observer receives server shutdown notice: passed.
+  - Customer conservation invariant (arrived = served + left): passed.
+
+Scope note:
+  Tests were executed on one Linux computer using the loopback interface.
+  A run across separate physical computers was not performed in this environment.

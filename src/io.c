@@ -1,4 +1,5 @@
 #include "io.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -28,6 +29,39 @@ STATUS io_init_log(const char *filename) {
   return STATUS_OK;
 }
 
+
+// Open a shared log for an independently launched worker without truncating
+// records already written by initialization or other processes.
+STATUS io_open_log_append(const char *filename) {
+  if (filename == NULL)
+    return STATUS_NULL_PTR;
+  int fd = open(filename, O_WRONLY | O_CREAT | O_APPEND, 0666);
+  if (fd < 0)
+    return STATUS_ERROR;
+  if (log_fd != -1)
+    io_close_log();
+  log_fd = fd;
+  return STATUS_OK;
+}
+
+// Write all bytes, retrying short writes and EINTR. One formatted event is
+// emitted through a single descriptor operation whenever the OS permits.
+static STATUS write_all(int fd, const char *msg, size_t length) {
+  size_t offset = 0;
+  while (offset < length) {
+    ssize_t written = write(fd, msg + offset, length - offset);
+    if (written < 0) {
+      if (errno == EINTR)
+        continue;
+      return STATUS_ERROR;
+    }
+    if (written == 0)
+      return STATUS_ERROR;
+    offset += (size_t)written;
+  }
+  return STATUS_OK;
+}
+
 // Close the log file and reset the file descriptor
 void io_close_log(void) {
   if (log_fd != -1) {
@@ -42,11 +76,7 @@ STATUS io_write_console(const char *msg) {
     return STATUS_NULL_PTR;
   }
   size_t len = strlen(msg);
-  ssize_t size = write(STDOUT_FILENO, msg, len);
-  if (size < 0 || (size_t)size != len) {
-    return STATUS_ERROR;
-  }
-  return STATUS_OK;
+  return write_all(STDOUT_FILENO, msg, len);
 }
 
 // Write a string to the log file using the write system call
@@ -58,11 +88,7 @@ STATUS io_write_log(const char *msg) {
     return STATUS_ERROR;
   }
   size_t len = strlen(msg);
-  ssize_t size = write(log_fd, msg, len);
-  if (size < 0 || (size_t)size != len) {
-    return STATUS_ERROR;
-  }
-  return STATUS_OK;
+  return write_all(log_fd, msg, len);
 }
 
 // Write a string to both console and log file
@@ -94,7 +120,7 @@ STATUS io_printf_console(const char *fmt, ...) {
   char buffer[IO_BUFFER_SIZE];
   int len = vsnprintf(buffer, IO_BUFFER_SIZE, fmt, args);
   va_end(args);
-  if (len < 0) {
+  if (len < 0 || len >= IO_BUFFER_SIZE) {
     return STATUS_ERROR;
   }
   STATUS res = io_write_console(buffer);
@@ -111,7 +137,7 @@ STATUS io_printf_log(const char *fmt, ...) {
   char buffer[IO_BUFFER_SIZE];
   int len = vsnprintf(buffer, IO_BUFFER_SIZE, fmt, args);
   va_end(args);
-  if (len < 0) {
+  if (len < 0 || len >= IO_BUFFER_SIZE) {
     return STATUS_ERROR;
   }
   STATUS res = io_write_log(buffer);
@@ -128,7 +154,7 @@ STATUS io_printf_both(const char *fmt, ...) {
   char buffer[IO_BUFFER_SIZE];
   int len = vsnprintf(buffer, IO_BUFFER_SIZE, fmt, args);
   va_end(args);
-  if (len < 0) {
+  if (len < 0 || len >= IO_BUFFER_SIZE) {
     return STATUS_ERROR;
   }
   STATUS res = io_write_both(buffer);
