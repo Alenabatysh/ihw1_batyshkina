@@ -6,6 +6,9 @@
 // Open and initialize the log file for writing
 STATUS io_init_log(const char *filename);
 
+// Open an existing log for independent worker processes in append mode.
+STATUS io_open_log_append(const char *filename);
+
 // Close the log file and release the file descriptor
 void io_close_log(void);
 

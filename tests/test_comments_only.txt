@@ -1,3 +1,0 @@
-# This file contains only comments
-# No actual configuration parameters
-# Program should use default values

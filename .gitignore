@@ -1,9 +1,7 @@
-build/
-supermarket
-supermarket_condvar
-supermarket_named
-simulation.log
-*.o
-*.d
-supermarket_server
-supermarket_client
+/build/
+/supermarket
+/supermarket_udp_server
+/supermarket_udp_client
+/simulation.log
+/core
+core.*

@@ -1,4 +1,3 @@
-# Long enough to exercise observer disconnect/reconnect while the model runs.
 total_customers = 45
 queue_capacity = 10
 shopping_time_min = 5

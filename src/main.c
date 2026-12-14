@@ -1,10 +1,10 @@
 #include "config.h"
-#include "display.h"
 #include "io.h"
 #include "network.h"
 #include "rng.h"
 #include "simulation.h"
 #include "types.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -19,32 +19,26 @@
 #define SHM_NAME "/supermarket_shm"
 static Simulation *g_sim = NULL; // Global pointer for SIGINT handler
 
-// SIGINT handler: set interrupted flag and wake up all sleeping processes
+// SIGINT/SIGTERM handler: stop new arrivals and wake idle cashiers.
+// Do not release SERVICE_DONE: a customer waiting for checkout must remain
+// blocked until a cashier actually completes service, otherwise statistics
+// can report a customer as served when the cashier was interrupted mid-checkout.
 void sigint_handler(int sig) {
   (void)sig;
   if (g_sim != NULL) {
-    g_sim->interrupted = 1;
     Simulation *sim = g_sim;
-    (void)sim;
-
-    // Wake up cashiers waiting on customers_ready
+    sim->interrupted = 1;
     for (int i = 0; i < NUM_CASHIERS; i++)
-      sem_post(CUSTOMERS_READY(i));
-
-    // Wake up customers waiting for service_done
-    for (int i = 0; i < g_sim->customers_generated; i++)
-      sem_post(SERVICE_DONE(i));
+      (void)sem_post(CUSTOMERS_READY(i));
   }
 }
 
-// Entry point: dispatch by role (init / display / cashier / generator /
-// cleanup)
+// entry point: init, UDP publisher, cashiers, generator and cleanup.
 int main(int argc, char *argv[]) {
   if (argc < 2) {
     printf("Usage: %s <role> [args]\n", argv[0]);
-    printf(
-        "Roles: init, display, publisher <server_ip> <port>, cashier <id>,\n");
-    printf("       generator, cleanup\n");
+    printf("Roles: init, publisher-udp <server_ip> <port>,\n");
+    printf("       cashier <id>, generator, cleanup\n");
     return 1;
   }
 
@@ -75,10 +69,31 @@ int main(int argc, char *argv[]) {
 
     // Create and map shared memory
     shm_fd = shm_open(SHM_NAME, O_CREAT | O_RDWR, 0666);
-    ftruncate(shm_fd, sizeof(Simulation));
-    sim = mmap(0, sizeof(Simulation), PROT_READ | PROT_WRITE, MAP_SHARED,
+    if (shm_fd < 0) {
+      perror("shm_open");
+      return 1;
+    }
+    if (ftruncate(shm_fd, (off_t)sizeof(Simulation)) == -1) {
+      perror("ftruncate");
+      close(shm_fd);
+      shm_unlink(SHM_NAME);
+      return 1;
+    }
+    sim = mmap(NULL, sizeof(Simulation), PROT_READ | PROT_WRITE, MAP_SHARED,
                shm_fd, 0);
-    sim_init(sim, &config); // Init state and semaphores
+    if (sim == MAP_FAILED) {
+      perror("mmap");
+      close(shm_fd);
+      shm_unlink(SHM_NAME);
+      return 1;
+    }
+    if (sim_init(sim, &config) != STATUS_OK) {
+      fprintf(stderr, "ERROR: failed to initialize semaphores.\n");
+      munmap(sim, sizeof(Simulation));
+      close(shm_fd);
+      shm_unlink(SHM_NAME);
+      return 1;
+    }
 
     munmap(sim, sizeof(Simulation));
     close(shm_fd);
@@ -90,12 +105,24 @@ int main(int argc, char *argv[]) {
     shm_fd = shm_open(SHM_NAME, O_RDWR, 0666);
     if (shm_fd == -1)
       return 1;
-    sim = mmap(0, sizeof(Simulation), PROT_READ | PROT_WRITE, MAP_SHARED,
+    sim = mmap(NULL, sizeof(Simulation), PROT_READ | PROT_WRITE, MAP_SHARED,
                shm_fd, 0);
+    if (sim == MAP_FAILED) {
+      perror("mmap");
+      close(shm_fd);
+      return 1;
+    }
 
-    // Attach to named semaphores so we can close/unlink them properly
-    sim_attach_named_sems(sim);
+    // Attach to named semaphores so cleanup does not destroy invalid handles.
+    if (sim_attach_named_sems(sim) != STATUS_OK) {
+      fprintf(stderr, "ERROR: cannot open simulation semaphores.\n");
+      munmap(sim, sizeof(Simulation));
+      close(shm_fd);
+      return 1;
+    }
 
+    if (io_open_log_append("simulation.log") != STATUS_OK)
+      fprintf(stderr, "WARNING: simulation.log is unavailable for appending.\n");
     sim->stats.simulation_end_time = sim->current_time;
     sim_print_stats(sim);
 
@@ -127,8 +154,8 @@ int main(int argc, char *argv[]) {
     return 0;
   }
 
-  if (strcmp(role, "publisher") == 0 && argc != 4) {
-    fprintf(stderr, "Usage: %s publisher <server_ip> <port>\n", argv[0]);
+  if (strcmp(role, "publisher-udp") == 0 && argc != 4) {
+    fprintf(stderr, "Usage: %s %s <server_ip> <port>\n", argv[0], role);
     return 1;
   }
 
@@ -138,102 +165,145 @@ int main(int argc, char *argv[]) {
     perror("shm_open (did you run 'init'?)");
     return 1;
   }
-  sim = mmap(0, sizeof(Simulation), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd,
-             0);
+  sim = mmap(NULL, sizeof(Simulation), PROT_READ | PROT_WRITE, MAP_SHARED,
+             shm_fd, 0);
+  if (sim == MAP_FAILED) {
+    perror("mmap");
+    close(shm_fd);
+    return 1;
+  }
   g_sim = sim;
 
-  // Open named semaphores by name in this process
-  sim_attach_named_sems(sim);
+  // Open and validate named semaphore handles in this process.
+  if (sim_attach_named_sems(sim) != STATUS_OK) {
+    fprintf(stderr, "ERROR: cannot open simulation semaphores.\n");
+    munmap(sim, sizeof(Simulation));
+    close(shm_fd);
+    return 1;
+  }
+  if (io_open_log_append("simulation.log") != STATUS_OK)
+    fprintf(stderr, "WARNING: simulation.log is unavailable for appending.\n");
 
-  // Install SIGINT handler
+  // Handle both interactive Ctrl+C and the TERM signal used by supervisors.
   struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
   sa.sa_handler = sigint_handler;
   sigemptyset(&sa.sa_mask);
   sa.sa_flags = 0;
-  sigaction(SIGINT, &sa, NULL);
-
-  // publisher: periodically sends an integrated state snapshot to TCP server
-  if (strcmp(role, "publisher") == 0 && argc > 3) {
-    (void)network_publish_simulation(sim, argv[2], argv[3]);
+  if (sigaction(SIGINT, &sa, NULL) == -1 ||
+      sigaction(SIGTERM, &sa, NULL) == -1) {
+    perror("sigaction");
+    munmap(sim, sizeof(Simulation));
+    close(shm_fd);
+    return 1;
   }
-  // display (legacy local dashboard from IDZ-3)
-  else if (strcmp(role, "display") == 0) {
-    display_init();
-    while (!sim->simulation_finished && !sim->interrupted) {
-      display_render(sim);
-      usleep(50000); // 50ms refresh rate
-    }
-    display_render(sim);
-    display_cleanup();
+
+  // UDP publisher sends integrated snapshots without modifying the model.
+  if (strcmp(role, "publisher-udp") == 0 && argc > 3) {
+    (void)network_publish_udp_simulation(sim, argv[2], argv[3]);
   }
   // cashier
   else if (strcmp(role, "cashier") == 0 && argc > 2) {
-    int id = atoi(argv[2]);
-    cashier_process(sim, id);
+    char *end = NULL;
+    errno = 0;
+    long parsed_id = strtol(argv[2], &end, 10);
+    if (errno != 0 || end == argv[2] || *end != '\0' ||
+        parsed_id < 0 || parsed_id >= NUM_CASHIERS) {
+      fprintf(stderr, "ERROR: cashier id must be 0 or 1.\n");
+      munmap(sim, sizeof(Simulation));
+      close(shm_fd);
+      return 1;
+    }
+    cashier_process(sim, (int)parsed_id);
   }
-  // generator (spawns customers via fork)
+  // Generator creates one child process per customer and waits for all of them.
   else if (strcmp(role, "generator") == 0) {
+    pid_t child_pids[MAX_CUSTOMERS];
+    int child_count = 0;
     rng_init(sim->config.random_seed);
 
-    for (int i = 0; i < sim->config.total_customers; i++) {
-      if (sim->interrupted ||
-          sim->current_time >= sim->config.work_day_duration)
-        break;
-
-      // Sleep for random interval between arrivals
-      int interval = rng_range(sim->config.arrival_interval_min,
-                               sim->config.arrival_interval_max);
-      usleep(interval * 1000 * sim->config.time_scale);
-
+    for (int i = 0; i < sim->config.total_customers; ++i) {
       if (sim->interrupted)
         break;
 
-      // Update the model clock while holding the time mutex.
-      sem_wait(MUTEX_TIME);
+      sem_wait_retry(MUTEX_TIME);
+      int current_time = sim->current_time;
+      sem_post(MUTEX_TIME);
+      if (current_time >= sim->config.work_day_duration)
+        break;
+
+      int interval = rng_range(sim->config.arrival_interval_min,
+                               sim->config.arrival_interval_max);
+      usleep((useconds_t)interval * 1000U *
+             (useconds_t)sim->config.time_scale);
+      if (sim->interrupted)
+        break;
+
+      sem_wait_retry(MUTEX_TIME);
       sim->current_time += interval;
       sim->customers[i].arrival_time = sim->current_time;
       sem_post(MUTEX_TIME);
 
-      // The arrival counter is part of the shared statistics and must use
-      // the same mutex as all other readers and writers of simulation stats.
-      sem_wait(MUTEX_STATS);
-      sim->stats.total_arrived++;
-      sem_post(MUTEX_STATS);
-
       sim->customers[i].id = i;
       sim->customers[i].items_count =
           rng_range(sim->config.items_min, sim->config.items_max);
+      sim->customers[i].queue_id = -1;
+      sim->customers[i].pid = -1;
 
-      // Spawn a new process for this customer
+      sem_wait_retry(MUTEX_STATS);
+      sim->stats.total_arrived++;
+      sem_post(MUTEX_STATS);
+
+      // Publish the upper ID bound before the signal handler can wake a child.
+      sim->customers_generated = i + 1;
+
       pid_t c_pid = fork();
       if (c_pid == 0) {
-        signal(SIGINT, SIG_IGN);    // Child doesn't handle SIGINT
-        sim_attach_named_sems(sim); // Re-open semaphores in child
+        // Customer children are released by the parent/cashier semaphores.
+        signal(SIGINT, SIG_IGN);
+        signal(SIGTERM, SIG_IGN);
+        if (sim_attach_named_sems(sim) != STATUS_OK)
+          _exit(1);
         customer_process(sim, i);
-        exit(0);
+        _exit(0);
       } else if (c_pid > 0) {
         sim->customers[i].pid = c_pid;
-        sim->customers_generated++;
+        child_pids[child_count++] = c_pid;
       } else {
-        perror("fork customer failed");
+        // Keep the accounting invariant even if the OS refuses a fork.
+        perror("fork customer failed; customer leaves without service");
+        sem_wait_retry(MUTEX_STATS);
+        sim->stats.total_left_no_service++;
+        sem_post(MUTEX_STATS);
       }
     }
 
-    // Wait for all spawned customers to finish
-    for (int i = 0; i < sim->customers_generated; i++) {
-      waitpid(sim->customers[i].pid, NULL, 0);
+    // Reap every child even when waitpid is interrupted by SIGINT/SIGTERM.
+    for (int i = 0; i < child_count; ++i) {
+      int status;
+      pid_t waited;
+      do {
+        waited = waitpid(child_pids[i], &status, 0);
+      } while (waited == -1 && errno == EINTR);
+      if (waited == -1)
+        perror("waitpid customer");
     }
 
-    // Close the entrance and wake up cashiers to let them terminate
-    sem_wait(MUTEX_TIME);
+    // No new customers will enter; wake idle cashiers so they can terminate.
+    sem_wait_retry(MUTEX_TIME);
     sim->entrance_closed = 1;
     sem_post(MUTEX_TIME);
-
-    for (int i = 0; i < NUM_CASHIERS; i++) {
+    for (int i = 0; i < NUM_CASHIERS; ++i)
       sem_post(CUSTOMERS_READY(i));
-    }
+  }
+  else {
+    fprintf(stderr, "ERROR: unknown role '%s'.\\n", role);
+    munmap(sim, sizeof(Simulation));
+    close(shm_fd);
+    return 1;
   }
 
+  io_close_log();
   munmap(sim, sizeof(Simulation));
   close(shm_fd);
   return 0;
